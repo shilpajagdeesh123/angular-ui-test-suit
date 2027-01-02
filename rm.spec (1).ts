@@ -1,0 +1,357 @@
+import { test as base, expect, chromium } from '@playwright/test';
+import type { BrowserContext, Locator, Page } from '@playwright/test';
+import { test as standardTest } from './fixture';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import environments from '../config/environments.json';
+
+// RMS Trade Correction regression. Place beside dashboard.spec.ts in tests/.
+// Reuses the dedicated application-role Edge profile created by auth.cjs.
+const env = (process.env.TEST_ENV || 'qa').trim().toLowerCase();
+const role = (process.env.TEST_ROLE || 'application').trim().toLowerCase();
+const cfg = environments[env as keyof typeof environments];
+if (!cfg?.appUrl) throw new Error(`Unknown TEST_ENV: ${env}`);
+if (role !== 'application') throw new Error('Run RMS tests with TEST_ROLE=application.');
+const origin = new URL(cfg.appUrl).origin;
+const screenUrl = new URL(process.env.RMS_PAGE_PATH || '/rmsTradeCorrection', origin);
+if (screenUrl.origin !== origin || screenUrl.username || screenUrl.password) {
+  throw new Error('RMS_PAGE_PATH must identify a page on the configured application origin.');
+}
+const authDir = path.resolve('.auth');
+const timeout = 60_000;
+const apiPath = process.env.RMS_SEARCH_API_PATH?.trim();
+if (apiPath && (!apiPath.startsWith('/') || apiPath.includes('?') || apiPath.includes('#'))) {
+  throw new Error('RMS_SEARCH_API_PATH must be the backend pathname only, without query parameters.');
+}
+const requireRecords = process.env.RMS_REQUIRE_RECORDS !== '0';
+const requireFilterColumns = process.env.RMS_REQUIRE_FILTER_COLUMNS === '1';
+const viewPauseMs = Number(process.env.RMS_PAUSE_MS ?? process.env.DASHBOARD_PAUSE_MS ?? '10000');
+if (!Number.isInteger(viewPauseMs) || viewPauseMs < 0 || viewPauseMs > 120_000) {
+  throw new Error('RMS_PAUSE_MS must be a whole number between 0 and 120000.');
+}
+const captureScreenshots = (process.env.RMS_CAPTURE_SCREENSHOT ?? process.env.DASHBOARD_CAPTURE_SCREENSHOT) !== '0';
+const fullPageScreenshot = (process.env.RMS_SCREENSHOT_FULL_PAGE ?? process.env.DASHBOARD_SCREENSHOT_FULL_PAGE) !== '0';
+const processedCentre = (process.env.RMS_PROCESSED_CENTRE || 'SG').trim();
+if (!['SG', 'HK', 'All items'].includes(processedCentre)) {
+  throw new Error('RMS_PROCESSED_CENTRE must be SG, HK or All items (if available).');
+}
+const allItems = process.env.RMS_ALL_ITEMS_LABEL || 'All items';
+
+interface DateValue { ui: string; iso: string; api: string; }
+function dateValue(value: string): DateValue {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(value.trim());
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!m && !iso) throw new Error('Expected date format MM/DD/YYYY or YYYY-MM-DD.');
+  const year = Number(m ? m[3] : iso![1]);
+  const month = Number(m ? m[1] : iso![2]);
+  const day = Number(m ? m[2] : iso![3]);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    throw new Error('Invalid calendar date.');
+  }
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+  return { ui: `${mm}/${dd}/${year}`, iso: `${year}-${mm}-${dd}`, api: `${year}/${mm}/${dd}` };
+}
+const from = dateValue(process.env.RMS_FROM_DATE || '01/01/2017');
+const to = dateValue(process.env.RMS_TO_DATE || '01/31/2018');
+if (from.iso > to.iso) throw new Error('The positive search test needs From Date <= To Date.');
+
+// Worker-scoped context reuses the approved sign-in profile for all tests.
+// Each test opens and closes its own tab. The project already uses one worker.
+const persistentTest = base.extend<{}, { edgeProfile: BrowserContext }>({
+  edgeProfile: [async ({}, use) => {
+    if (!process.env.LOCALAPPDATA) throw new Error('Run from Windows PowerShell.');
+    const profile = path.join(process.env.LOCALAPPDATA, 'AngularRegressionEdge', env, 'application');
+    if (!fs.existsSync(profile) || !fs.existsSync(path.join(authDir, `${env}.json`))) {
+      throw new Error('Run npm run auth successfully for the application role first.');
+    }
+    const context = await chromium.launchPersistentContext(profile, {
+      channel: 'msedge', headless: false, chromiumSandbox: true,
+      ignoreHTTPSErrors: false, timeout: 120_000
+    });
+    try {
+      if (process.env.USE_SESSION_STORAGE === '1') {
+        const sessionPath = path.join(authDir, `${env}.session.json`);
+        if (!fs.existsSync(sessionPath)) {
+          throw new Error('Session state missing. Set USE_SESSION_STORAGE=1 and rerun npm run auth.');
+        }
+        const data = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as Record<string, string>;
+        await context.addInitScript(({ data, origin }) => {
+          if (location.origin !== origin) return;
+          for (const [k, v] of Object.entries(data)) {
+            // Populate a fresh tab, without overwriting an updated token on a later reload.
+            if (sessionStorage.getItem(k) === null) sessionStorage.setItem(k, String(v));
+          }
+        }, { data, origin });
+      }
+      await use(context);
+    } finally {
+      await context.close().catch(() => {});
+    }
+  }, { scope: 'worker', timeout: 180_000 }],
+  page: async ({ edgeProfile }, use) => {
+    const page = await edgeProfile.newPage();
+    try { await use(page); } finally { await page.close().catch(() => {}); }
+  }
+});
+
+// Optional: use the demo's original storage-state fixture on machines where
+// corporate Edge policy permits ordinary isolated browser contexts.
+const test = (process.env.RMS_PERSISTENT_EDGE ?? process.env.DASHBOARD_PERSISTENT_EDGE) === '0' ? standardTest : persistentTest;
+test.describe.configure({ mode: 'default' });
+test.setTimeout(180_000);
+
+async function dateInputs(page: Page): Promise<{start: Locator; end: Locator}> {
+  // Angular Material range inputs typically expose these classes/attributes.
+  // The screenshot does not reveal DOM attributes; overrides allow adjustment.
+  const startOverride = process.env.RMS_START_SELECTOR;
+  const endOverride = process.env.RMS_END_SELECTOR;
+  if (startOverride || endOverride) {
+    if (!startOverride || !endOverride) throw new Error('Set both RMS date input selectors.');
+    return { start: page.locator(startOverride), end: page.locator(endOverride) };
+  }
+  const start = page.locator('input[matstartdate]:visible, input.mat-start-date:visible, input[placeholder="Start date" i]:visible');
+  const end = page.locator('input[matenddate]:visible, input.mat-end-date:visible, input[placeholder="End date" i]:visible');
+  if (await start.count() === 1 && await end.count() === 1) return { start, end };
+  const range = page.locator('mat-date-range-input:visible input:visible:not([type="hidden"])');
+  if (await range.count() === 2) return { start: range.nth(0), end: range.nth(1) };
+  throw new Error('Date inputs not uniquely identified. Inspect both inputs in Edge and set RMS_START_SELECTOR and RMS_END_SELECTOR.');
+}
+
+async function enterDate(input: Locator, value: DateValue) {
+  await expect(input, 'Date input should be editable').toBeEditable();
+  const type = await input.getAttribute('type');
+  await input.fill(type === 'date' ? value.iso : value.ui);
+  await input.press('Tab'); // commit Angular form value
+}
+async function expectDate(input: Locator, value: DateValue) {
+  await expect.poll(async () => {
+    try { return dateValue(await input.inputValue()).iso; }
+    catch { return 'invalid or empty'; }
+  }, { message: `Date input should retain ${value.ui}` }).toBe(value.iso);
+}
+
+const title = (page: Page) => page.getByText('RMS Trade Correction', { exact: true });
+const tradesTitle = (page: Page) => page.getByText(/^DTCC Trades\s*:?$/i);
+const search = (page: Page) => page.getByRole('button', { name: 'Search', exact: true });
+const reset = (page: Page) => page.getByRole('button', { name: 'Reset', exact: true });
+const exact = (value: string) => new RegExp(`^${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+
+function isRmsPage(page: Page): boolean {
+  if (page.isClosed()) return false;
+  try {
+    const actual = new URL(page.url());
+    return actual.origin === origin &&
+      actual.pathname.replace(/\/$/, '') === screenUrl.pathname.replace(/\/$/, '') &&
+      (!screenUrl.hash || actual.hash.split('?')[0] === screenUrl.hash.split('?')[0]);
+  } catch { return false; }
+}
+
+async function dropdown(page: Page, label: string, override?: string): Promise<Locator> {
+  if (override) return page.locator(override);
+  // First try the accessible name, then Angular Material form-field markup.
+  const accessible = page.getByRole('combobox', { name: exact(label) });
+  if (await accessible.count() === 1) return accessible;
+  const byLabel = page.getByLabel(label, { exact: true });
+  if (await byLabel.count() === 1) return byLabel;
+  const field = page.locator('mat-form-field:visible').filter({
+    has: page.getByText(label, { exact: true })
+  }).locator('mat-select:visible, select:visible, [role="combobox"]:visible');
+  if (await field.count() === 1) return field;
+  throw new Error(`Could not uniquely locate the ${label} dropdown. Inspect the element and set its RMS selector override.`);
+}
+
+async function selectedText(control: Locator): Promise<string> {
+  return control.evaluate(el => el instanceof HTMLSelectElement
+    ? Array.from(el.selectedOptions).map(o => o.text.trim()).join(', ')
+    : (el as HTMLElement).innerText.trim());
+}
+async function assertSelected(control: Locator, label: string, value: string) {
+  await expect.poll(() => selectedText(control), { message: `${label} should be ${value}`, timeout: 10_000 }).toMatch(exact(value));
+}
+async function selectDropdown(control: Locator, page: Page, label: string, value: string) {
+  await expect(control, `${label} dropdown`).toBeVisible();
+  if (!(exact(value).test(await selectedText(control)))) {
+    const tag = await control.evaluate(el => el.tagName.toLowerCase());
+    if (tag === 'select') {
+      await control.selectOption({ label: value });
+    } else {
+      await control.click();
+      await page.getByRole('option', { name: exact(value) }).click();
+      // A multi-select overlay may remain open after selection.
+      if (await control.getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape');
+    }
+  }
+  await assertSelected(control, label, value);
+}
+
+async function tradeGrid(page: Page): Promise<Locator> {
+  const grid = process.env.RMS_GRID_SELECTOR
+    ? page.locator(process.env.RMS_GRID_SELECTOR)
+    : page.locator('table:visible, mat-table:visible, [role="table"]:visible, [role="grid"]:visible')
+        .filter({ hasText: /Sequence Id/i }).filter({ hasText: /Trade Id/i });
+  await expect(grid, 'DTCC Trades grid should be uniquely identifiable').toHaveCount(1, { timeout });
+  await expect(grid).toBeVisible({ timeout });
+  return grid;
+}
+const noRecordsText = /^(?:No (?:records|data|trades|results)(?: found| available| to display)?[.!]?|0 records)$/i;
+const rowSelector = process.env.RMS_ROW_SELECTOR ||
+  'tbody tr, mat-row, tr[mat-row], .mat-row, .mat-mdc-row, [role="row"]:has([role="cell"]), [role="row"]:has([role="gridcell"])';
+
+interface GridState { rows: string[][]; empty: boolean; signature: string; }
+async function gridState(page: Page, grid: Locator): Promise<GridState> {
+  const rows = await grid.locator(rowSelector).evaluateAll(elements => {
+    return elements.flatMap(row => {
+      if (row.closest('thead') || row.querySelector('th, mat-header-cell, [role="columnheader"]')) return [];
+      if (!row.getClientRects().length) return [];
+      const cells = Array.from(row.querySelectorAll('td, mat-cell, [role="cell"], [role="gridcell"]'))
+        .map(cell => (cell as HTMLElement).innerText.trim());
+      // Exclude header/filter-only rows and single-cell no-data messages.
+      if (cells.length < 2 || cells.every(cell => !cell || /^search$/i.test(cell))) return [];
+      return [cells];
+    });
+  });
+  const emptyMessage = process.env.RMS_EMPTY_SELECTOR
+    ? page.locator(process.env.RMS_EMPTY_SELECTOR)
+    : page.getByText(noRecordsText);
+  const empty = await emptyMessage.first().isVisible().catch(() => false);
+  return { rows, empty, signature: JSON.stringify([rows, empty]) };
+}
+
+async function assertGridResult(page: Page, grid: Locator, before: GridState, apiConfirmed: boolean): Promise<GridState> {
+  let latest = before;
+  let changed = false;
+  await expect.poll(async () => {
+    latest = await gridState(page, grid);
+    if (latest.signature !== before.signature) changed = true;
+    if (!apiConfirmed && !changed) return 'Waiting for a new grid result';
+    if (latest.rows.length > 0 && !latest.empty) return 'Records';
+    if (latest.empty && latest.rows.length === 0) return 'No records';
+    return 'Waiting for data or an explicit empty-result message';
+  }, {
+    timeout,
+    message: 'Search should produce fresh grid rows or an explicit no-record result. If the grid stays unchanged, configure RMS_SEARCH_API_PATH with the verified backend path.'
+  }).toMatch(/^(Records|No records)$/);
+  if (requireRecords) expect(latest.rows.length, 'The positive regression scenario expects matching trades. Choose a known data range or set RMS_REQUIRE_RECORDS=0 for an empty-result-allowed run.').toBeGreaterThan(0);
+  console.log(`DTCC Trades visible result rows: ${latest.rows.length}${latest.empty ? ' (no records)' : ''}`);
+  return latest;
+}
+
+async function verifyRowFilters(grid: Locator, state: GridState, centre: string, status: string, testInfo: import('@playwright/test').TestInfo) {
+  if (!state.rows.length) return;
+  const headers = await grid.locator('thead tr:first-child th, mat-header-row mat-header-cell, [role="columnheader"]').evaluateAll(cells =>
+    cells.map(cell => (cell as HTMLElement).innerText.trim()));
+  const expected: Array<{ label: string; value: string; match: RegExp }> = [];
+  if (centre !== allItems && centre !== 'All items') expected.push({ label: 'Booking Centre', value: centre, match: /booking cent(?:re|er)/i });
+  if (status !== allItems) expected.push({ label: 'Process Status', value: status, match: /process status/i });
+  for (const filter of expected) {
+    const index = headers.findIndex(h => filter.match.test(h));
+    if (index < 0) {
+      const message = `${filter.label} column not found: selected filter verified, but returned row values could not be checked.`;
+      if (requireFilterColumns) throw new Error(message);
+      testInfo.annotations.push({ type: 'coverage', description: message });
+      console.warn(message);
+      continue;
+    }
+    for (let i = 0; i < state.rows.length; i++) {
+      // Assert booleans rather than printing underlying confidential row values.
+      expect(exact(filter.value).test(state.rows[i][index] || ''), `${filter.label} should match ${filter.value} in visible result row ${i + 1}`).toBe(true);
+    }
+  }
+}
+
+test.beforeEach(async ({ page }) => {
+  await page.goto(screenUrl.href, { waitUntil: 'domcontentloaded', timeout });
+  await expect.poll(() => isRmsPage(page), { timeout, message: 'Expected RMS Trade Correction route; verify RMS_PAGE_PATH or refresh authentication.' }).toBe(true);
+  await expect(title(page)).toBeVisible({ timeout });
+  await expect(tradesTitle(page)).toBeVisible({ timeout });
+  await expect(search(page)).toBeVisible();
+  await expect(reset(page)).toBeVisible();
+});
+
+// Capture only the RMS screen, never an unexpected login page.
+test.afterEach(async ({ page }, testInfo) => {
+  if (viewPauseMs > 0 && !page.isClosed()) {
+    await test.step(`Visual review pause (${viewPauseMs / 1000} seconds)`, async () => {
+      console.log(`Keeping RMS Trade Correction open for ${viewPauseMs / 1000} seconds...`);
+      await delay(viewPauseMs);
+    });
+  }
+  if (!captureScreenshots || !isRmsPage(page)) return;
+  await test.step('Capture RMS Trade Correction UI result', async () => {
+    const testId = testInfo.title.match(/^TC\d+/)?.[0] || 'RMS';
+    const screenshotPath = testInfo.outputPath(`${testId}-rms-trade-correction.png`);
+    try {
+      const image = await page.screenshot({ type: 'png', fullPage: fullPageScreenshot, animations: 'disabled', timeout: 15_000 });
+      if (!isRmsPage(page)) return;
+      fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+      fs.writeFileSync(screenshotPath, image);
+      await testInfo.attach(`${testId} - RMS Trade Correction UI result`, { path: screenshotPath, contentType: 'image/png' });
+      console.log(`RMS screenshot saved: ${screenshotPath}`);
+    } catch {
+      console.warn('RMS screenshot or report attachment could not be saved.');
+      testInfo.annotations.push({ type: 'screenshot', description: 'UI evidence capture or attachment failed.' });
+    }
+  });
+});
+
+// Single reusable workflow for all three scenarios. Change only the data.
+const scenarios = [
+  { id: 'TC006', name: 'Search RMS trades for SG', centre: 'SG', status: allItems },
+  { id: 'TC007', name: 'Search RMS trades for HK', centre: 'HK', status: allItems },
+  { id: 'TC008', name: 'Search RMS trades with PROCESSED status', centre: processedCentre === 'All items' ? allItems : processedCentre, status: 'PROCESSED' }
+];
+
+for (const scenario of scenarios) {
+  test(`${scenario.id} - ${scenario.name}`, async ({ page }, testInfo) => {
+    const tradeType = await dropdown(page, 'Trade Type', process.env.RMS_TRADE_TYPE_SELECTOR);
+    const status = await dropdown(page, 'Process Status', process.env.RMS_PROCESS_STATUS_SELECTOR);
+    const centre = await dropdown(page, 'Booking Centre', process.env.RMS_BOOKING_CENTRE_SELECTOR);
+    const { start, end } = await dateInputs(page);
+    const grid = await tradeGrid(page);
+
+    await test.step(`Select All items / ${scenario.status} / ${scenario.centre}`, async () => {
+      await selectDropdown(tradeType, page, 'Trade Type', allItems);
+      await selectDropdown(status, page, 'Process Status', scenario.status);
+      await selectDropdown(centre, page, 'Booking Centre', scenario.centre);
+      await enterDate(start, from);
+      await enterDate(end, to);
+      await expectDate(start, from);
+      await expectDate(end, to);
+    });
+
+    let apiConfirmed = false;
+    let before: GridState;
+    await test.step('Click Search and wait for results', async () => {
+      before = await gridState(page, grid);
+      await expect(search(page)).toBeEnabled({ timeout });
+      if (apiPath) {
+        const [response] = await Promise.all([
+          page.waitForResponse(r => new URL(r.url()).pathname === apiPath && ['xhr', 'fetch'].includes(r.request().resourceType()) && r.request().method() !== 'OPTIONS', { timeout }),
+          search(page).click()
+        ]);
+        expect(response.ok(), `Configured RMS search API should succeed (HTTP ${response.status()})`).toBe(true);
+        expect(await response.finished(), 'RMS response body should complete').toBeNull();
+        apiConfirmed = true;
+        // API path is confirmed by the user; request schema is not known yet.
+        testInfo.annotations.push({ type: 'coverage', description: 'API response status checked; request filter parameter names and payload schema are not configured.' });
+      } else {
+        await search(page).click();
+        testInfo.annotations.push({ type: 'coverage', description: 'UI-only search check. Set RMS_SEARCH_API_PATH to enable backend HTTP status validation.' });
+      }
+    });
+
+    await test.step('Validate filters and DTCC Trades results', async () => {
+      const result = await assertGridResult(page, grid, before!, apiConfirmed);
+      await assertSelected(tradeType, 'Trade Type', allItems);
+      await assertSelected(status, 'Process Status', scenario.status);
+      await assertSelected(centre, 'Booking Centre', scenario.centre);
+      await expectDate(start, from);
+      await expectDate(end, to);
+      await expect(tradesTitle(page)).toBeVisible();
+      await verifyRowFilters(grid, result, scenario.centre, scenario.status, testInfo);
+    });
+  });
+}
